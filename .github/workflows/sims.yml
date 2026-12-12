@@ -123,10 +123,16 @@ jobs:
           builds=$BUILD
           [ "$builds" = both ] && builds=live,ptr
           # Also leaves out specs without a gear-season profile, and PTR jobs whose baseline SimC cannot load yet.
+          # Capture the exit status so the log is printed even when the script fails (bash -e would exit first).
+          status=0
           matrix=$(node scripts/sims/matrix.mjs --profiles ../profiles --builds "$builds" \
             --fights "$FIGHTS" --specs "$SPECS" --sources "$SOURCES" --target-error "$TARGET_ERROR" \
-            --simc "docker:$IMAGE" --skipped-out ../matrix-skipped.json 2> ../matrix.log)
+            --simc "docker:$IMAGE" --skipped-out ../matrix-skipped.json 2> ../matrix.log) || status=$?
           cat ../matrix.log
+          if [ "$status" != 0 ]; then
+            echo "::error title=matrix.mjs failed::exit $status: $(tail -1 ../matrix.log)"
+            exit "$status"
+          fi
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
           echo "jobs=$(node -e 'console.log(JSON.parse(process.argv[1]).include.length)' "$matrix")" >> "$GITHUB_OUTPUT"
           {
