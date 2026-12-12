@@ -156,7 +156,8 @@ jobs:
     needs: setup
     if: needs.setup.outputs.jobs != '0'
     runs-on: ubuntu-latest
-    # 286 splits per fight at target_error 0.5, then the best 10 at 0.1: ~10 min for st+aoe3+aoe5.
+    # 286 splits per fight at target_error 0.5, then the best 10 at 0.1: ~10 min for st+aoe3+aoe5;
+    # coverage (~40 trinkets x 2 in st, the ones without an effect again in aoe3) ~5-10 min more.
     timeout-minutes: 120
     strategy:
       fail-fast: false
@@ -198,14 +199,29 @@ jobs:
             --fights "$FIGHTS" --simc "docker:${{ matrix.image }}" --profiles "../inputs/profiles-${{ matrix.channel }}" \
             --threads "$(nproc)" --simc-channel "${{ matrix.channel }}" --out ../out
 
+      # Which trinket effects SimC gives value for the spec (each trinket vs a stand-in with its stats only).
+      # A failure here never holds back the stat results.
+      - name: Coverage
+        if: always()
+        continue-on-error: true
+        working-directory: app
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          node scripts/sims/run-coverage.mjs --spec "${{ matrix.spec }}" --build "${{ matrix.build }}" --season "${{ matrix.season }}" \
+            --simc "docker:${{ matrix.image }}" --profiles "../inputs/profiles-${{ matrix.channel }}" \
+            --threads "$(nproc)" --simc-channel "${{ matrix.channel }}" --out ../out
+
       - uses: actions/upload-artifact@v4
         with:
           name: statshard-${{ matrix.build }}-${{ matrix.spec }}
           retention-days: 7
-          # statskipped-*.json: a PTR job whose baseline SimC could not load (exits cleanly).
+          # statskipped-*.json / covskipped-*.json: a PTR job whose baseline SimC could not load (exits cleanly).
           path: |
             out/statshard-*.json
             out/statskipped-*.json
+            out/covshard-*.json
+            out/covskipped-*.json
 
       - if: failure()
         uses: actions/upload-artifact@v4
@@ -252,7 +268,7 @@ jobs:
           mkdir -p dist shards
           # Keep files this run did not redo (other build, other specs, skipped PTR) from the previous statdist release.
           tag=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '[.[] | select(.tag_name | startswith("statdist-"))][0].tag_name // ""')
-          if [ -n "$tag" ]; then gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern 'statdist-*.json' --dir dist; fi
+          if [ -n "$tag" ]; then gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern 'statdist-*.json' --pattern 'coverage-*.json' --dir dist; fi
           rm -f dist/statdist-manifest.json
           node app/scripts/sims/merge-stats.mjs --out dist shards inputs/statskipped-matrix.json
           ls -la dist
@@ -261,6 +277,8 @@ jobs:
             const pct = (b) => (b ? `crit ${b.crit}% haste ${b.haste}% mastery ${b.mastery}% vers ${b.vers}%` : "-");
             const lines = ["### Published", `- ${m.updated.length} files updated, ${m.files.length} in the release`, "### Best splits (st)",
               ...m.files.map((f) => `- ${f.build} ${f.season} ${f.specId}: ${pct(f.best.st)}`)];
+            lines.push("### Trinket coverage (effect / none / error)", ...m.coverage.map((c) => `- ${c.build} ${c.season} ${c.specId}: ${c.trinkets.effect} / ${c.trinkets.none} / ${c.trinkets.error}, APL ${c.apl || "?"}`));
+            if (m.coverageSkipped.length) lines.push("### Coverage skipped", ...m.coverageSkipped.map((s) => `- ${s.build} ${s.specId}: ${s.reason}`));
             if (m.skipped.length) lines.push("### Skipped (previous files kept)", ...m.skipped.map((s) => `- ${s.build} ${s.specId}: ${s.reason}`));
             console.log(lines.join("\n"));
           ' >> "$GITHUB_STEP_SUMMARY"
