@@ -119,6 +119,15 @@ jobs:
           if [ -n "$tag" ]; then gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern 'statdist-*.json' --dir statdist; fi
           echo "Stat distribution results: ${tag:-none}"
 
+      # The optimized base character wears the best items of the newest gear sims (the latest release).
+      - name: Get gear sim results
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p gearsims
+          gh release download --repo "$GITHUB_REPOSITORY" --pattern 'sims-*.json' --dir gearsims || true
+          echo "Gear sim results: $(ls gearsims | wc -l) files"
+
       - name: Build job matrix
         id: matrix
         working-directory: app
@@ -139,7 +148,7 @@ jobs:
             --profiles-live "../profiles-$CHANNEL" --simc-live "docker:$LIVE_IMAGE" --channel-live "$CHANNEL" \
             --profiles-ptr "../profiles-$PTR_CHANNEL" --simc-ptr "docker:$PTR_IMAGE" --channel-ptr "$PTR_CHANNEL" \
             --fights "$FIGHTS" --specs "$SPECS" --sources "$SOURCES" --target-error "$TARGET_ERROR" \
-            --stat-results ../statdist --skipped-out ../matrix-skipped.json 2> ../matrix.log) || status=$?
+            --stat-results ../statdist --gear-results ../gearsims --skipped-out ../matrix-skipped.json 2> ../matrix.log) || status=$?
           cat ../matrix.log
           if [ "$status" != 0 ]; then
             echo "::error title=matrix.mjs failed::exit $status: $(tail -1 ../matrix.log)"
@@ -160,6 +169,7 @@ jobs:
             app/src/data
             profiles-*
             statdist
+            gearsims
             matrix-skipped.json
 
       - if: hashFiles('simc-image.tar.zst') != ''
@@ -180,7 +190,7 @@ jobs:
       fail-fast: false
       max-parallel: 20
       matrix: ${{ fromJSON(needs.setup.outputs.matrix) }}
-    name: ${{ matrix.build }} ${{ matrix.season }} ${{ matrix.spec }} ${{ matrix.fight }} ${{ matrix.part }}
+    name: ${{ matrix.build }} ${{ matrix.season }} ${{ matrix.spec }} ${{ matrix.fight }} ${{ matrix.base }} ${{ matrix.part }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -213,14 +223,14 @@ jobs:
         working-directory: app
         run: |
           node scripts/sims/run-spec.mjs --spec "${{ matrix.spec }}" --fight "${{ matrix.fight }}" --build "${{ matrix.build }}" \
-            --season "${{ matrix.season }}" --part "${{ matrix.part }}" --simc "docker:${{ matrix.image }}" \
-            --profiles "../inputs/profiles-${{ matrix.channel }}" --stat-results ../inputs/statdist --threads "$(nproc)" \
+            --season "${{ matrix.season }}" --base "${{ matrix.base || 'profile' }}" --part "${{ matrix.part }}" --simc "docker:${{ matrix.image }}" \
+            --profiles "../inputs/profiles-${{ matrix.channel }}" --stat-results ../inputs/statdist --gear-results ../inputs/gearsims --threads "$(nproc)" \
             ${TARGET_ERROR:+--target-error "$TARGET_ERROR"} ${SOURCES:+--sources "$SOURCES"} \
             --simc-channel "${{ matrix.channel }}" --out ../out
 
       - name: Name the shard
         id: shard
-        run: echo "name=shard-${{ matrix.build }}-${{ matrix.spec }}-${{ matrix.fight }}-${{ strategy.job-index }}" >> "$GITHUB_OUTPUT"
+        run: echo "name=shard-${{ matrix.build }}-${{ matrix.spec }}-${{ matrix.fight }}-${{ matrix.base }}-${{ strategy.job-index }}" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -275,13 +285,13 @@ jobs:
         run: |
           mkdir -p dist shards
           # Keep files this run did not redo (other build, other specs, skipped PTR) from the previous release.
-          gh release download --repo "$GITHUB_REPOSITORY" --pattern 'sims-*.json' --dir dist || true
+          gh release download --repo "$GITHUB_REPOSITORY" --pattern 'sims-*.json' --pattern 'optimized-*.json' --dir dist || true
           node app/scripts/sims/merge.mjs --out dist --stats inputs/statdist shards inputs/matrix-skipped.json
           ls -la dist
           node -e '
             const m = JSON.parse(require("fs").readFileSync("dist/manifest.json", "utf8"));
             const lines = ["### Published", `- ${m.updated.length} files updated, ${m.files.length} in the release`];
-            if (m.skipped.length) lines.push("### Skipped (previous files kept)", ...m.skipped.map((s) => `- ${s.build} ${s.specId}: ${s.reason}`));
+            if (m.skipped.length) lines.push("### Skipped (previous files kept)", ...m.skipped.map((s) => `- ${s.build} ${s.specId}${s.base === "optimized" ? " optimized" : ""}: ${s.reason}`));
             console.log(lines.join("\n"));
           ' >> "$GITHUB_STEP_SUMMARY"
 
