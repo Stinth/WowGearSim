@@ -105,6 +105,15 @@ jobs:
           echo "ptr=$ptr" >> "$GITHUB_OUTPUT"
           echo "summary=live $live ($CHANNEL), PTR $ptr ($PTR_CHANNEL)" >> "$GITHUB_OUTPUT"
 
+      # The optimized base character wears the best items of the newest gear sims (the latest release).
+      - name: Get gear sim results
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p gearsims
+          gh release download --repo "$GITHUB_REPOSITORY" --pattern 'sims-*.json' --dir gearsims || true
+          echo "Gear sim results: $(ls gearsims | wc -l) files"
+
       - name: Build job matrix
         id: matrix
         working-directory: app
@@ -122,7 +131,7 @@ jobs:
           matrix=$(node scripts/sims/stat-matrix.mjs --builds "$builds" --specs "$SPECS" \
             --profiles-live "../profiles-$CHANNEL" --simc-live "docker:$LIVE_IMAGE" --channel-live "$CHANNEL" \
             --profiles-ptr "../profiles-$PTR_CHANNEL" --simc-ptr "docker:$PTR_IMAGE" --channel-ptr "$PTR_CHANNEL" \
-            --skipped-out ../statskipped-matrix.json 2> ../matrix.log) || status=$?
+            --gear-results ../gearsims --skipped-out ../statskipped-matrix.json 2> ../matrix.log) || status=$?
           cat ../matrix.log
           if [ "$status" != 0 ]; then
             echo "::error title=stat-matrix.mjs failed::exit $status: $(tail -1 ../matrix.log)"
@@ -142,6 +151,7 @@ jobs:
           path: |
             app/src/data
             profiles-*
+            gearsims
             statskipped-matrix.json
 
       - if: hashFiles('simc-image.tar.zst') != ''
@@ -197,7 +207,7 @@ jobs:
         run: |
           node scripts/sims/run-stats.mjs --spec "${{ matrix.spec }}" --build "${{ matrix.build }}" --season "${{ matrix.season }}" \
             --fights "$FIGHTS" --simc "docker:${{ matrix.image }}" --profiles "../inputs/profiles-${{ matrix.channel }}" \
-            --threads "$(nproc)" --simc-channel "${{ matrix.channel }}" --out ../out
+            --gear-results ../inputs/gearsims --threads "$(nproc)" --simc-channel "${{ matrix.channel }}" --out ../out
 
       # Which trinket effects SimC gives value for the spec (each trinket vs a stand-in with its stats only).
       # A failure here never holds back the stat results.
@@ -210,7 +220,7 @@ jobs:
         run: |
           node scripts/sims/run-coverage.mjs --spec "${{ matrix.spec }}" --build "${{ matrix.build }}" --season "${{ matrix.season }}" \
             --simc "docker:${{ matrix.image }}" --profiles "../inputs/profiles-${{ matrix.channel }}" \
-            --threads "$(nproc)" --simc-channel "${{ matrix.channel }}" --out ../out
+            --gear-results ../inputs/gearsims --threads "$(nproc)" --simc-channel "${{ matrix.channel }}" --out ../out
 
       - uses: actions/upload-artifact@v4
         with:
