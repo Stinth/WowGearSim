@@ -1,0 +1,276 @@
+# Weekly SimulationCraft secondary stat distribution sims, published as JSON releases tagged
+# statdist-* (never marked latest: the gear sims and the site read the latest release). Like
+# sims.yml, the sim code and item data come from private repos: SOURCE_REPO (secret, owner/name),
+# checked out with SOURCE_READ_TOKEN (secret, fine-grained token with contents: read on that repo
+# and its item data repo).
+#
+# The gear sims (sims.yml) read the newest statdist release: specs whose gear is built rather than
+# taken from a SimC profile (e.g. the next season on PTR) use their best split as the baseline, and
+# every spec's best splits are shown on the site. Scheduled the day before the gear sims.
+#
+# Never triggered by pull requests, so forks cannot reach the secret.
+name: Stat distribution sims
+
+on:
+  schedule:
+    # Tuesdays 18:00 UTC, after the US weekly reset and before the gear sims on Wednesday.
+    - cron: '0 18 * * 2'
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: SimC version for live
+        type: choice
+        options: [latest, nightly]
+        default: latest
+      ptr_channel:
+        description: SimC version for PTR (nightly has the next season's data long before an image is published)
+        type: choice
+        options: [nightly, latest]
+        default: nightly
+      build:
+        description: Game build
+        type: choice
+        options: [both, live, ptr]
+        default: both
+      specs:
+        description: Spec IDs, comma separated (empty = every DPS and tank spec with a baseline)
+        type: string
+        default: ''
+      fights:
+        description: Fights
+        type: string
+        default: st,aoe3,aoe5
+      app_ref:
+        description: Source branch or commit
+        type: string
+        default: main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stat-dist
+  cancel-in-progress: false
+
+env:
+  CHANNEL: ${{ inputs.channel || 'latest' }}
+  PTR_CHANNEL: ${{ inputs.ptr_channel || 'nightly' }}
+  FIGHTS: ${{ inputs.fights || 'st,aoe3,aoe5' }}
+
+jobs:
+  setup:
+    if: github.repository_owner == 'Stinth'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+      jobs: ${{ steps.matrix.outputs.jobs }}
+      simc: ${{ steps.simc.outputs.summary }}
+      app_sha: ${{ steps.app.outputs.sha }}
+    steps:
+      - name: Check out sim source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ secrets.SOURCE_REPO }}
+          ref: ${{ inputs.app_ref || 'main' }}
+          token: ${{ secrets.SOURCE_READ_TOKEN }}
+          path: app
+          persist-credentials: false
+
+      - id: app
+        run: echo "sha=$(git -C app rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Sync item data
+        working-directory: app
+        env:
+          GITHUB_TOKEN: ${{ secrets.SOURCE_READ_TOKEN }}
+          # The stat sims need the item data only.
+          SIM_DATA_REPO: ''
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          node scripts/sync-item-data.mjs
+
+      - name: Get SimC
+        id: simc
+        run: |
+          live=$(bash app/scripts/sims/get-simc.sh "$CHANNEL")
+          ptr=$(bash app/scripts/sims/get-simc.sh "$PTR_CHANNEL")
+          echo "live=$live" >> "$GITHUB_OUTPUT"
+          echo "ptr=$ptr" >> "$GITHUB_OUTPUT"
+          echo "summary=live $live ($CHANNEL), PTR $ptr ($PTR_CHANNEL)" >> "$GITHUB_OUTPUT"
+
+      - name: Build job matrix
+        id: matrix
+        working-directory: app
+        env:
+          BUILD: ${{ inputs.build || 'both' }}
+          SPECS: ${{ inputs.specs || '' }}
+          LIVE_IMAGE: ${{ steps.simc.outputs.live }}
+          PTR_IMAGE: ${{ steps.simc.outputs.ptr }}
+        run: |
+          builds=$BUILD
+          [ "$builds" = both ] && builds=live,ptr
+          # One job per spec x build (every fight). Leaves out specs without a baseline and PTR jobs SimC
+          # cannot load. The exit status is kept so the log is printed even when the script fails.
+          status=0
+          matrix=$(node scripts/sims/stat-matrix.mjs --builds "$builds" --specs "$SPECS" \
+            --profiles-live "../profiles-$CHANNEL" --simc-live "docker:$LIVE_IMAGE" --channel-live "$CHANNEL" \
+            --profiles-ptr "../profiles-$PTR_CHANNEL" --simc-ptr "docker:$PTR_IMAGE" --channel-ptr "$PTR_CHANNEL" \
+            --skipped-out ../statskipped-matrix.json 2> ../matrix.log) || status=$?
+          cat ../matrix.log
+          if [ "$status" != 0 ]; then
+            echo "::error title=stat-matrix.mjs failed::exit $status: $(tail -1 ../matrix.log)"
+            exit "$status"
+          fi
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          echo "jobs=$(node -e 'console.log(JSON.parse(process.argv[1]).include.length)' "$matrix")" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Stat distribution jobs"
+            grep -E 'jobs|^skip|season' ../matrix.log | sed 's/^/- /'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stat-inputs
+          retention-days: 3
+          path: |
+            app/src/data
+            profiles-*
+            statskipped-matrix.json
+
+      - if: hashFiles('simc-image.tar.zst') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: stat-simc-image
+          retention-days: 3
+          compression-level: 0
+          path: simc-image.tar.zst
+
+  stats:
+    needs: setup
+    if: needs.setup.outputs.jobs != '0'
+    runs-on: ubuntu-latest
+    # 286 splits per fight at target_error 0.5, then the best 10 at 0.1: ~10 min for st+aoe3+aoe5.
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJSON(needs.setup.outputs.matrix) }}
+    name: ${{ matrix.build }} ${{ matrix.season }} ${{ matrix.spec }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ secrets.SOURCE_REPO }}
+          ref: ${{ needs.setup.outputs.app_sha }}
+          token: ${{ secrets.SOURCE_READ_TOKEN }}
+          path: app
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: stat-inputs
+          path: inputs
+
+      - if: matrix.channel == 'nightly'
+        uses: actions/download-artifact@v4
+        with:
+          name: stat-simc-image
+
+      - name: Load SimC
+        run: |
+          mkdir -p app/src && mv inputs/app/src/data app/src/data
+          if [ "${{ matrix.channel }}" = nightly ]; then zstd -dc simc-image.tar.zst | docker load; else docker pull "${{ matrix.image }}"; fi
+
+      - name: Sim
+        working-directory: app
+        run: |
+          node scripts/sims/run-stats.mjs --spec "${{ matrix.spec }}" --build "${{ matrix.build }}" --season "${{ matrix.season }}" \
+            --fights "$FIGHTS" --simc "docker:${{ matrix.image }}" --profiles "../inputs/profiles-${{ matrix.channel }}" \
+            --threads "$(nproc)" --simc-channel "${{ matrix.channel }}" --out ../out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: statshard-${{ matrix.build }}-${{ matrix.spec }}
+          retention-days: 7
+          # statskipped-*.json: a PTR job whose baseline SimC could not load (exits cleanly).
+          path: |
+            out/statshard-*.json
+            out/statskipped-*.json
+
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: statshard-${{ matrix.build }}-${{ matrix.spec }}-logs
+          retention-days: 7
+          path: out/work/**/*.log
+
+  publish:
+    needs: [setup, stats]
+    if: always() && needs.setup.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ secrets.SOURCE_REPO }}
+          ref: ${{ needs.setup.outputs.app_sha }}
+          token: ${{ secrets.SOURCE_READ_TOKEN }}
+          path: app
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: statshard-*
+          path: shards
+          merge-multiple: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: stat-inputs
+          path: inputs
+
+      - name: Merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p dist shards
+          # Keep files this run did not redo (other build, other specs, skipped PTR) from the previous statdist release.
+          tag=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '[.[] | select(.tag_name | startswith("statdist-"))][0].tag_name // ""')
+          if [ -n "$tag" ]; then gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern 'statdist-*.json' --dir dist; fi
+          rm -f dist/statdist-manifest.json
+          node app/scripts/sims/merge-stats.mjs --out dist shards inputs/statskipped-matrix.json
+          ls -la dist
+          node -e '
+            const m = JSON.parse(require("fs").readFileSync("dist/statdist-manifest.json", "utf8"));
+            const pct = (b) => (b ? `crit ${b.crit}% haste ${b.haste}% mastery ${b.mastery}% vers ${b.vers}%` : "-");
+            const lines = ["### Published", `- ${m.updated.length} files updated, ${m.files.length} in the release`, "### Best splits (st)",
+              ...m.files.map((f) => `- ${f.build} ${f.season} ${f.specId}: ${pct(f.best.st)}`)];
+            if (m.skipped.length) lines.push("### Skipped (previous files kept)", ...m.skipped.map((s) => `- ${s.build} ${s.specId}: ${s.reason}`));
+            console.log(lines.join("\n"));
+          ' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="statdist-$(date -u +%Y-%m-%d)-${GITHUB_RUN_ID}"
+          # --latest=false: the gear sims and the site take the latest release, which stays the gear sims'.
+          gh release create "$tag" dist/*.json --repo "$GITHUB_REPOSITORY" --latest=false \
+            --title "Stat distributions $(date -u +%Y-%m-%d)" \
+            --notes "Source ${{ needs.setup.outputs.app_sha }}, SimC ${{ needs.setup.outputs.simc }}. Stat jobs: ${{ needs.stats.result }}."
