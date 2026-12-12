@@ -12,10 +12,15 @@ on:
   workflow_dispatch:
     inputs:
       channel:
-        description: SimC version
+        description: SimC version for live
         type: choice
         options: [latest, nightly]
         default: latest
+      ptr_channel:
+        description: SimC version for PTR (nightly has the next season's data long before an image is published)
+        type: choice
+        options: [nightly, latest]
+        default: nightly
       build:
         description: Game build
         type: choice
@@ -51,6 +56,7 @@ concurrency:
 
 env:
   CHANNEL: ${{ inputs.channel || 'latest' }}
+  PTR_CHANNEL: ${{ inputs.ptr_channel || 'nightly' }}
   TARGET_ERROR: ${{ inputs.target_error || '' }}
   SOURCES: ${{ inputs.sources || '' }}
 
@@ -58,11 +64,11 @@ jobs:
   setup:
     if: github.repository_owner == 'Stinth'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
       jobs: ${{ steps.matrix.outputs.jobs }}
-      image: ${{ steps.simc.outputs.image }}
+      simc: ${{ steps.simc.outputs.summary }}
       app_sha: ${{ steps.app.outputs.sha }}
     steps:
       - name: Check out sim source
@@ -91,25 +97,27 @@ jobs:
           npm ci --ignore-scripts --no-audit --no-fund
           node scripts/sync-item-data.mjs
 
+      # Live and PTR can run different SimC builds: PTR sims the next season once its item data is
+      # on the PTR, and only nightly SimC has its data (tier set, talents) until an image is published.
       - name: Get SimC
         id: simc
         run: |
-          if [ "$CHANNEL" = nightly ]; then
-            # Build the head of SimC's default branch.
-            git clone --depth 1 https://github.com/simulationcraft/simc.git simc-src
-            docker build -t simc:nightly simc-src
-            image=simc:nightly
-            docker save "$image" | zstd -T0 -3 > simc-image.tar.zst
-          else
-            docker pull simulationcraftorg/simc:latest
-            # Pin the digest so every job runs the same build.
-            image=$(docker inspect --format '{{index .RepoDigests 0}}' simulationcraftorg/simc:latest)
-          fi
-          echo "image=$image" >> "$GITHUB_OUTPUT"
-          id=$(docker create "$image")
-          docker cp "$id:/app/SimulationCraft/profiles" profiles
-          docker rm "$id"
-          docker run --rm "$image" | head -1
+          live=$(bash app/scripts/sims/get-simc.sh "$CHANNEL")
+          ptr=$(bash app/scripts/sims/get-simc.sh "$PTR_CHANNEL")
+          echo "live=$live" >> "$GITHUB_OUTPUT"
+          echo "ptr=$ptr" >> "$GITHUB_OUTPUT"
+          echo "summary=live $live ($CHANNEL), PTR $ptr ($PTR_CHANNEL)" >> "$GITHUB_OUTPUT"
+
+      # Specs whose gear is built (no gear profile, e.g. the next season on PTR) take their secondary
+      # stats from the stat distribution sims (stat-dist.yml); their newest release, if any.
+      - name: Get stat distribution results
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p statdist
+          tag=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '[.[] | select(.tag_name | startswith("statdist-"))][0].tag_name // ""')
+          if [ -n "$tag" ]; then gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern 'statdist-*.json' --dir statdist; fi
+          echo "Stat distribution results: ${tag:-none}"
 
       - name: Build job matrix
         id: matrix
@@ -118,16 +126,20 @@ jobs:
           BUILD: ${{ inputs.build || 'both' }}
           FIGHTS: ${{ inputs.fights || 'st,aoe3,aoe5' }}
           SPECS: ${{ inputs.specs || '' }}
-          IMAGE: ${{ steps.simc.outputs.image }}
+          LIVE_IMAGE: ${{ steps.simc.outputs.live }}
+          PTR_IMAGE: ${{ steps.simc.outputs.ptr }}
         run: |
           builds=$BUILD
           [ "$builds" = both ] && builds=live,ptr
-          # Also leaves out specs without a gear-season profile, and PTR jobs whose baseline SimC cannot load yet.
-          # Capture the exit status so the log is printed even when the script fails (bash -e would exit first).
+          # Each build sims its season (live the live one, PTR the newest). Also leaves out specs
+          # without a baseline, built baselines without a stat split, and PTR jobs SimC cannot load.
+          # The exit status is kept so the log is printed even when the script fails.
           status=0
-          matrix=$(node scripts/sims/matrix.mjs --profiles ../profiles --builds "$builds" \
+          matrix=$(node scripts/sims/matrix.mjs --builds "$builds" \
+            --profiles-live "../profiles-$CHANNEL" --simc-live "docker:$LIVE_IMAGE" --channel-live "$CHANNEL" \
+            --profiles-ptr "../profiles-$PTR_CHANNEL" --simc-ptr "docker:$PTR_IMAGE" --channel-ptr "$PTR_CHANNEL" \
             --fights "$FIGHTS" --specs "$SPECS" --sources "$SOURCES" --target-error "$TARGET_ERROR" \
-            --simc "docker:$IMAGE" --skipped-out ../matrix-skipped.json 2> ../matrix.log) || status=$?
+            --stat-results ../statdist --skipped-out ../matrix-skipped.json 2> ../matrix.log) || status=$?
           cat ../matrix.log
           if [ "$status" != 0 ]; then
             echo "::error title=matrix.mjs failed::exit $status: $(tail -1 ../matrix.log)"
@@ -137,7 +149,7 @@ jobs:
           echo "jobs=$(node -e 'console.log(JSON.parse(process.argv[1]).include.length)' "$matrix")" >> "$GITHUB_OUTPUT"
           {
             echo "### Sim jobs"
-            grep -E 'jobs|^skip' ../matrix.log | sed 's/^/- /'
+            grep -E 'jobs|^skip|season' ../matrix.log | sed 's/^/- /'
           } >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4
@@ -146,10 +158,11 @@ jobs:
           retention-days: 3
           path: |
             app/src/data
-            profiles
+            profiles-*
+            statdist
             matrix-skipped.json
 
-      - if: env.CHANNEL == 'nightly'
+      - if: hashFiles('simc-image.tar.zst') != ''
         uses: actions/upload-artifact@v4
         with:
           name: simc-image
@@ -167,7 +180,7 @@ jobs:
       fail-fast: false
       max-parallel: 20
       matrix: ${{ fromJSON(needs.setup.outputs.matrix) }}
-    name: ${{ matrix.build }} ${{ matrix.spec }} ${{ matrix.fight }} ${{ matrix.part }}
+    name: ${{ matrix.build }} ${{ matrix.season }} ${{ matrix.spec }} ${{ matrix.fight }} ${{ matrix.part }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -186,7 +199,7 @@ jobs:
           name: inputs
           path: inputs
 
-      - if: env.CHANNEL == 'nightly'
+      - if: matrix.channel == 'nightly'
         uses: actions/download-artifact@v4
         with:
           name: simc-image
@@ -194,16 +207,16 @@ jobs:
       - name: Load SimC
         run: |
           mkdir -p app/src && mv inputs/app/src/data app/src/data
-          if [ "$CHANNEL" = nightly ]; then zstd -dc simc-image.tar.zst | docker load; else docker pull "${{ needs.setup.outputs.image }}"; fi
+          if [ "${{ matrix.channel }}" = nightly ]; then zstd -dc simc-image.tar.zst | docker load; else docker pull "${{ matrix.image }}"; fi
 
       - name: Sim
         working-directory: app
         run: |
           node scripts/sims/run-spec.mjs --spec "${{ matrix.spec }}" --fight "${{ matrix.fight }}" --build "${{ matrix.build }}" \
-            --part "${{ matrix.part }}" --simc "docker:${{ needs.setup.outputs.image }}" \
-            --profiles ../inputs/profiles --threads "$(nproc)" \
+            --season "${{ matrix.season }}" --part "${{ matrix.part }}" --simc "docker:${{ matrix.image }}" \
+            --profiles "../inputs/profiles-${{ matrix.channel }}" --stat-results ../inputs/statdist --threads "$(nproc)" \
             ${TARGET_ERROR:+--target-error "$TARGET_ERROR"} ${SOURCES:+--sources "$SOURCES"} \
-            --simc-channel "$CHANNEL" --out ../out
+            --simc-channel "${{ matrix.channel }}" --out ../out
 
       - name: Name the shard
         id: shard
@@ -263,7 +276,7 @@ jobs:
           mkdir -p dist shards
           # Keep files this run did not redo (other build, other specs, skipped PTR) from the previous release.
           gh release download --repo "$GITHUB_REPOSITORY" --pattern 'sims-*.json' --dir dist || true
-          node app/scripts/sims/merge.mjs --out dist shards inputs/matrix-skipped.json
+          node app/scripts/sims/merge.mjs --out dist --stats inputs/statdist shards inputs/matrix-skipped.json
           ls -la dist
           node -e '
             const m = JSON.parse(require("fs").readFileSync("dist/manifest.json", "utf8"));
@@ -279,4 +292,12 @@ jobs:
           tag="sims-$(date -u +%Y-%m-%d)-${CHANNEL}-${GITHUB_RUN_ID}"
           gh release create "$tag" dist/*.json --repo "$GITHUB_REPOSITORY" --latest \
             --title "Gear sims $(date -u +%Y-%m-%d) (SimC ${CHANNEL})" \
-            --notes "Source ${{ needs.setup.outputs.app_sha }}, SimC ${{ needs.setup.outputs.image }}. Sim jobs: ${{ needs.sim.result }}."
+            --notes "Source ${{ needs.setup.outputs.app_sha }}, SimC ${{ needs.setup.outputs.simc }}. Sim jobs: ${{ needs.sim.result }}."
+
+      # Rebuild the site: it syncs these sims and fetches the newest in-browser SimC engine at build time.
+      - name: Redeploy the site
+        env:
+          DEPLOY_HOOK: ${{ secrets.VERCEL_DEPLOY_HOOK }}
+        run: |
+          if [ -z "$DEPLOY_HOOK" ]; then echo "VERCEL_DEPLOY_HOOK not set: no redeploy."; exit 0; fi
+          curl -fsS -X POST "$DEPLOY_HOOK" > /dev/null && echo "Redeploy requested." >> "$GITHUB_STEP_SUMMARY"
