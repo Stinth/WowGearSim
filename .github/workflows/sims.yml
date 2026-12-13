@@ -125,7 +125,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p gearsims
-          gh release download --repo "$GITHUB_REPOSITORY" --pattern 'sims-*.json' --dir gearsims || true
+          gh release download --repo "$GITHUB_REPOSITORY" --pattern 'sims-*.json' --pattern 'optimized-*.json' --dir gearsims || true
           echo "Gear sim results: $(ls gearsims | wc -l) files"
 
       - name: Build job matrix
